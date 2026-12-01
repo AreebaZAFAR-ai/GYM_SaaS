@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { afterAll, describe, expect, it } from 'vitest';
-import { FileStore, LocalDiskBackend, S3Backend, type S3Like } from '../src/files/file-store';
+import { CloudinaryBackend, type FetchLike, FileStore, LocalDiskBackend, S3Backend, type S3Like } from '../src/files/file-store';
 
 const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
 
@@ -41,6 +42,42 @@ describe('§8 file storage', () => {
     expect((bucket.calls[0] as PutObjectCommand).input).not.toHaveProperty('ACL');
     await expect(store.save('proofs/ironhouse/a1.png', PNG)).rejects.toThrow();
     expect(await store.read('proofs/ironhouse/a1.png')).toEqual({ data: PNG, contentType: 'image/png' });
+    expect(await store.read('proofs/ironhouse/none.png')).toBeNull();
+  });
+
+  it('Cloudinary: private signed uploads, never overwritten, signed downloads, missing keys read as null', async () => {
+    const config = { cloudName: 'demo', apiKey: '1234', apiSecret: 'shh', folder: 'gym' };
+    const assets = new Map<string, Buffer>();
+    const calls: { url: string; params: Record<string, string> }[] = [];
+    const verify = (p: Record<string, string>) => {
+      const { signature, api_key, file: _file, ...rest } = p;
+      const toSign = Object.keys(rest).sort().map((k) => `${k}=${rest[k]}`).join('&');
+      expect(api_key).toBe('1234');
+      expect(signature).toBe(createHash('sha1').update(toSign + 'shh').digest('hex'));
+    };
+    const fetchFn: FetchLike = async (url, init) => {
+      if (init?.method === 'POST') {
+        const form = init.body!;
+        const params = Object.fromEntries([...form.entries()].filter(([, v]) => typeof v === 'string')) as Record<string, string>;
+        calls.push({ url, params });
+        verify(params);
+        if (assets.has(params.public_id)) return Response.json({ existing: true });
+        assets.set(params.public_id, Buffer.from(await (form.get('file') as Blob).arrayBuffer()));
+        return Response.json({ existing: false });
+      }
+      const params = Object.fromEntries(new URL(url).searchParams);
+      calls.push({ url, params });
+      verify(params);
+      const found = assets.get(params.public_id);
+      return found ? new Response(new Uint8Array(found)) : new Response('', { status: 404 });
+    };
+    const store = FileStore.with(new CloudinaryBackend(config, fetchFn));
+    await store.save('proofs/ironhouse/c1.png', PNG);
+    expect(calls[0].url).toBe('https://api.cloudinary.com/v1_1/demo/image/upload');
+    expect(calls[0].params).toMatchObject({ public_id: 'gym/proofs/ironhouse/c1', type: 'authenticated', overwrite: 'false' });
+    await expect(store.save('proofs/ironhouse/c1.png', PNG)).rejects.toThrow();
+    expect(await store.read('proofs/ironhouse/c1.png')).toEqual({ data: PNG, contentType: 'image/png' });
+    expect(calls[2].params).toMatchObject({ public_id: 'gym/proofs/ironhouse/c1', format: 'png', type: 'authenticated' });
     expect(await store.read('proofs/ironhouse/none.png')).toBeNull();
   });
 

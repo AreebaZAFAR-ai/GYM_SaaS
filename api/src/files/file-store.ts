@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve, sep } from 'node:path';
 import { GetObjectCommand, NoSuchKey, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { Inject, Injectable } from '@nestjs/common';
 import { ENV } from '../config/config.module';
-import type { Env } from '../config/env';
+import { cloudinaryConfig, type CloudinaryConfig, type Env } from '../config/env';
 
 /** §8: images only, 6 MB limit. */
 export const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
@@ -94,6 +95,62 @@ export class S3Backend implements Backend {
   }
 }
 
+/** The part of fetch this store uses (lets tests pass a fake). */
+export type FetchLike = (url: string, init?: { method?: string; body?: FormData }) => Promise<Response>;
+
+/**
+ * §8 storage on Cloudinary. Images are uploaded as "authenticated" (private) assets, so they
+ * are never reachable by a public URL; the API reads them back through Cloudinary's signed
+ * download endpoint and serves them only through its own signed links (§11).
+ */
+export class CloudinaryBackend implements Backend {
+  private readonly api: string;
+
+  constructor(
+    private readonly config: CloudinaryConfig,
+    private readonly fetchFn: FetchLike = (url, init) => fetch(url, init),
+  ) {
+    this.api = `https://api.cloudinary.com/v1_1/${encodeURIComponent(config.cloudName)}/image`;
+  }
+
+  async save(key: string, data: Buffer, contentType: ImageType): Promise<void> {
+    const params = this.signed({ public_id: this.publicId(key), type: 'authenticated', overwrite: 'false' });
+    const form = new FormData();
+    for (const [k, v] of Object.entries(params)) form.append(k, v);
+    form.append('file', new Blob([new Uint8Array(data)], { type: contentType }), key.split('/').pop());
+    const res = await this.fetchFn(`${this.api}/upload`, { method: 'POST', body: form });
+    const body = (await res.json().catch(() => ({}))) as { existing?: boolean; error?: { message?: string } };
+    if (!res.ok) throw new Error(`Cloudinary upload failed (${res.status}): ${body.error?.message ?? 'unknown error'}`);
+    // overwrite=false returns the existing asset instead of replacing it; treat that as a clash,
+    // the same guarantee as the disk store's 'wx' and the bucket's IfNoneMatch.
+    if (body.existing) throw new Error('File already exists');
+  }
+
+  async read(key: string): Promise<Buffer | null> {
+    const params = this.signed({ public_id: this.publicId(key), format: key.split('.').pop()!, type: 'authenticated' });
+    const res = await this.fetchFn(`${this.api}/download?${new URLSearchParams(params)}`);
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`Cloudinary download failed (${res.status})`);
+    return Buffer.from(await res.arrayBuffer());
+  }
+
+  /** "proofs/<gym>/<uuid>.jpg" -> "<folder>/proofs/<gym>/<uuid>" (Cloudinary keeps the format separately). */
+  private publicId(key: string): string {
+    return `${this.config.folder}/${key.replace(/\.[^./]+$/, '')}`;
+  }
+
+  /** Adds api_key, timestamp and the SHA-1 signature Cloudinary's API expects. */
+  private signed(params: Record<string, string>): Record<string, string> {
+    const all: Record<string, string> = { ...params, timestamp: String(Math.floor(Date.now() / 1000)) };
+    const toSign = Object.keys(all)
+      .sort()
+      .map((k) => `${k}=${all[k]}`)
+      .join('&');
+    const signature = createHash('sha1').update(toSign + this.config.apiSecret).digest('hex');
+    return { ...all, api_key: this.config.apiKey, signature };
+  }
+}
+
 export function createS3Client(env: Env): S3Client {
   return new S3Client({
     region: env.S3_REGION,
@@ -103,15 +160,20 @@ export function createS3Client(env: Env): S3Client {
 }
 
 /**
- * Where uploaded screenshots are kept (§8 Files): local disk in development,
- * an S3-compatible bucket when S3_BUCKET is set (required in production).
+ * Where uploaded screenshots are kept (§8 Files): Cloudinary when CLOUDINARY_* is set,
+ * otherwise an S3-compatible bucket when S3_BUCKET is set, otherwise local disk (development).
  */
 @Injectable()
 export class FileStore {
   private readonly backend: Backend;
 
   constructor(@Inject(ENV) env: Env) {
-    this.backend = env.S3_BUCKET ? new S3Backend(createS3Client(env), env.S3_BUCKET) : new LocalDiskBackend(env.UPLOAD_DIR ?? 'uploads');
+    const cloudinary = cloudinaryConfig(env);
+    this.backend = cloudinary
+      ? new CloudinaryBackend(cloudinary)
+      : env.S3_BUCKET
+        ? new S3Backend(createS3Client(env), env.S3_BUCKET)
+        : new LocalDiskBackend(env.UPLOAD_DIR ?? 'uploads');
   }
 
   /** Test seam: use a specific backend. */

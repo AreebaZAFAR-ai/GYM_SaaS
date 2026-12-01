@@ -38,14 +38,51 @@ const envSchema = z
     S3_ENDPOINT: z.url({ error: 'must be a URL' }).optional(),
     S3_ACCESS_KEY_ID: z.string().trim().min(1).optional(),
     S3_SECRET_ACCESS_KEY: z.string().trim().min(1).optional(),
+    /**
+     * §8 Files: Cloudinary as the image store. Set the three keys below, or CLOUDINARY_URL
+     * (cloudinary://<api_key>:<api_secret>@<cloud_name>) as shown in the Cloudinary console.
+     * When configured, screenshots are stored in Cloudinary (takes precedence over S3_BUCKET).
+     */
+    CLOUDINARY_URL: z
+      .string()
+      .trim()
+      .regex(/^cloudinary:\/\/[^:@\s]+:[^@\s]+@[^/\s]+\/?$/, 'must look like cloudinary://<api_key>:<api_secret>@<cloud_name>')
+      .optional(),
+    CLOUDINARY_CLOUD_NAME: z.string().trim().min(1).optional(),
+    CLOUDINARY_API_KEY: z.string().trim().min(1).optional(),
+    CLOUDINARY_API_SECRET: z.string().trim().min(1).optional(),
+    /** Cloudinary folder the screenshots go under. Default "gym". */
+    CLOUDINARY_FOLDER: z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+)*$/, 'must be letters, digits, - or _ (folders separated by /)')
+      .default('gym'),
+  })
+  .transform((env) => {
+    // CLOUDINARY_URL fills in whichever of the three keys are not set individually.
+    const m = env.CLOUDINARY_URL?.match(/^cloudinary:\/\/([^:]+):([^@]+)@([^/]+)\/?$/);
+    if (!m) return env;
+    return {
+      ...env,
+      CLOUDINARY_API_KEY: env.CLOUDINARY_API_KEY ?? decodeURIComponent(m[1]),
+      CLOUDINARY_API_SECRET: env.CLOUDINARY_API_SECRET ?? decodeURIComponent(m[2]),
+      CLOUDINARY_CLOUD_NAME: env.CLOUDINARY_CLOUD_NAME ?? m[3],
+    };
   })
   .superRefine((env, ctx) => {
     if (env.NODE_ENV === 'production' && !env.CORS_ORIGINS) {
       ctx.addIssue({ code: 'custom', path: ['CORS_ORIGINS'], message: 'is required in production' });
     }
     // §8: "Local disk in development; S3-compatible storage ... in production".
-    if (env.NODE_ENV === 'production' && !env.S3_BUCKET) {
-      ctx.addIssue({ code: 'custom', path: ['S3_BUCKET'], message: 'is required in production' });
+    const cloudinaryKeys = ['CLOUDINARY_CLOUD_NAME', 'CLOUDINARY_API_KEY', 'CLOUDINARY_API_SECRET'] as const;
+    const cloudinarySet = cloudinaryKeys.filter((k) => env[k]);
+    if (cloudinarySet.length > 0 && cloudinarySet.length < cloudinaryKeys.length) {
+      for (const key of cloudinaryKeys) {
+        if (!env[key]) ctx.addIssue({ code: 'custom', path: [key], message: 'is required when Cloudinary is configured' });
+      }
+    }
+    if (env.NODE_ENV === 'production' && !env.S3_BUCKET && cloudinarySet.length === 0) {
+      ctx.addIssue({ code: 'custom', path: ['S3_BUCKET'], message: 'is required in production (or configure CLOUDINARY_*)' });
     }
     if (env.S3_BUCKET) {
       for (const key of ['S3_ACCESS_KEY_ID', 'S3_SECRET_ACCESS_KEY'] as const) {
@@ -55,6 +92,19 @@ const envSchema = z
   });
 
 export type Env = z.infer<typeof envSchema>;
+
+export interface CloudinaryConfig {
+  cloudName: string;
+  apiKey: string;
+  apiSecret: string;
+  folder: string;
+}
+
+/** Cloudinary credentials when all three are configured, otherwise null. */
+export function cloudinaryConfig(env: Env): CloudinaryConfig | null {
+  if (!env.CLOUDINARY_CLOUD_NAME || !env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) return null;
+  return { cloudName: env.CLOUDINARY_CLOUD_NAME, apiKey: env.CLOUDINARY_API_KEY, apiSecret: env.CLOUDINARY_API_SECRET, folder: env.CLOUDINARY_FOLDER };
+}
 
 /**
  * Validates environment variables. Errors name the variable and the problem,
